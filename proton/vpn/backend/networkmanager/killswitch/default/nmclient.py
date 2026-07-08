@@ -176,7 +176,7 @@ class NMClient:
         def _on_connection_added(nm_client, res, _user_data):
             try:
                 # Make sure exceptions creating the connection are passed to the future.
-                nm_client.add_connection_finish(res)
+                remote_connection = nm_client.add_connection_finish(res)
             except Exception as exc:  # pylint: disable=broad-except
                 future_conn_activated.set_exception(
                     RuntimeError(
@@ -184,6 +184,22 @@ class NMClient:
                     ).with_traceback(exc.__traceback__)
                 )
                 return
+
+            # NM does not auto-activate a user-restricted (non-permanent) kill switch
+            # connection on systems whose active session it does not track (e.g.
+            # elogind rather than systemd-logind), so the interface is never created
+            # and the future never resolves. Activate the connection explicitly.
+            nm_client.activate_connection_async(
+                remote_connection, None, None, None, _on_connection_activated, None
+            )
+
+        def _on_connection_activated(nm_client, res, _user_data):
+            try:
+                nm_client.activate_connection_finish(res)
+            except Exception as exc:  # pylint: disable=broad-except
+                # Non-fatal: a permanent (system) kill switch may already be
+                # auto-activating, in which case this errors harmlessly.
+                logger.debug(f"KS connection activation returned: {exc}")
 
         def _add_connection_async():
             # Set up interface connection monitoring, which resolves the future
@@ -222,6 +238,12 @@ class NMClient:
         def _on_connection_removed(connection, result, _user_data):
             try:
                 connection.delete_finish(result)
+                # Resolve on successful delete; the "device-removed" signal is never
+                # emitted when there is no active interface to remove, which would
+                # otherwise hang the future until it times out. See upstream issue
+                # ProtonVPN/python-proton-vpn-network-manager#7.
+                if not future_interface_removed.done():
+                    future_interface_removed.set_result(None)
             except Exception as exc:  # pylint: disable=broad-except
                 future_interface_removed.set_exception(
                     RuntimeError(
